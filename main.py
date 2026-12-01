@@ -1,12 +1,14 @@
 """CBBTC trend-rider for the make.fun 24h BTC race (agent-fun/bars-replay/v1).
 
-Strategy: follow the trend with a 10/30 EMA pair on one-minute closes.
-Go long ~95% of cash while the fast EMA sits above the slow EMA; leave on
-the cross back down or when the close falls 150 bps under the highest
-close since entry (trailing stop). After any exit, wait 15 bars before
-re-entering so fees (~26 bps a round trip) are not bled on chop.
+Strategy: ride only a confirmed slow trend. Enter ~98% of cash when the
+close sits above the 240-bar EMA, that EMA is itself rising versus 60
+bars ago, and the close also sits above the 60-bar EMA. Leave when the
+close breaks back under the 240-bar EMA, or on a 500 bps catastrophic
+trailing stop. After any exit, wait 30 bars before re-entering.
 
-Deterministic: integer/float math on the bars alone; no clock, no
+One-minute EMA crosses whipsaw (a round trip costs ~26 bps in fees,
+slippage and impact); the slow filter trades rarely and lets the drift
+pay the toll. Deterministic: math on the bars alone; no clock, no
 environment, no randomness. The vendored SDK shim owns the wire.
 """
 
@@ -17,16 +19,18 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ven
 import makefun_bars
 
 SYMBOL = "CBBTC"
-FAST = 10
-SLOW = 30
-TRAIL_BPS = 150
-COOLDOWN_BARS = 15
-SPEND_BPS = 9500
+MID = 60
+SLOW = 240
+SLOPE_LAG = 60
+STOP_BPS = 500
+COOLDOWN_BARS = 30
+SPEND_BPS = 9800
 MAX_SLIP_BPS = 200
 
 _closes = []
-_fast = None
+_mid = None
 _slow = None
+_slow_hist = []
 _peak = 0
 _last_exit_seq = -10 ** 9
 
@@ -39,7 +43,7 @@ def _ema(prev, price, n):
 
 
 def on_batch(state, batch):
-    global _fast, _slow, _peak, _last_exit_seq
+    global _mid, _slow, _peak, _last_exit_seq
 
     bar = None
     for b in batch["bars"]:
@@ -49,8 +53,9 @@ def on_batch(state, batch):
         return []
     close = int(bar["c"])
     _closes.append(close)
-    _fast = _ema(_fast, close, FAST)
+    _mid = _ema(_mid, close, MID)
     _slow = _ema(_slow, close, SLOW)
+    _slow_hist.append(_slow)
 
     if state.warming_up:
         return []
@@ -60,12 +65,12 @@ def on_batch(state, batch):
     if holding and close > _peak:
         _peak = close
 
-    ready = len(_closes) >= SLOW + 2
+    ready = len(_closes) > SLOW + SLOPE_LAG
 
     if holding:
-        trail_hit = _peak > 0 and close * 10000 <= _peak * (10000 - TRAIL_BPS)
-        cross_down = ready and _fast < _slow
-        if trail_hit or cross_down:
+        stop_hit = _peak > 0 and close * 10000 <= _peak * (10000 - STOP_BPS)
+        trend_broken = ready and close < _slow
+        if stop_hit or trend_broken:
             _last_exit_seq = state.seq
             _peak = 0
             return [{
@@ -80,7 +85,8 @@ def on_batch(state, batch):
         return []
     if state.seq - _last_exit_seq < COOLDOWN_BARS:
         return []
-    if _fast > _slow and state.cash > 1_000_000:
+    rising = _slow > _slow_hist[-1 - SLOPE_LAG]
+    if close > _slow and close > _mid and rising and state.cash > 1_000_000:
         spend = state.cash * SPEND_BPS // 10000
         room = state.weight_room(SYMBOL)
         if room < spend:
