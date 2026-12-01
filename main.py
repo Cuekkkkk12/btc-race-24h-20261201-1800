@@ -20,10 +20,11 @@ import makefun_bars
 
 SYMBOL = "CBBTC"
 MID = 60
-SLOW = 240
-SLOPE_LAG = 60
+SLOW = 180
+SLOPE_LAG = 45
 STOP_BPS = 500
-COOLDOWN_BARS = 30
+EXIT_BAND_BPS = 100
+COOLDOWN_BARS = 60
 SPEND_BPS = 9800
 MAX_SLIP_BPS = 200
 
@@ -69,7 +70,7 @@ def on_batch(state, batch):
 
     if holding:
         stop_hit = _peak > 0 and close * 10000 <= _peak * (10000 - STOP_BPS)
-        trend_broken = ready and close < _slow
+        trend_broken = ready and close * 10000 < _slow * (10000 - EXIT_BAND_BPS)
         if stop_hit or trend_broken:
             _last_exit_seq = state.seq
             _peak = 0
@@ -86,7 +87,7 @@ def on_batch(state, batch):
     if state.seq - _last_exit_seq < COOLDOWN_BARS:
         return []
     rising = _slow > _slow_hist[-1 - SLOPE_LAG]
-    if close > _slow and close > _mid and rising and state.cash > 1_000_000:
+    if close > _slow and rising and state.cash > 1_000_000:
         spend = state.cash * SPEND_BPS // 10000
         room = state.weight_room(SYMBOL)
         if room < spend:
